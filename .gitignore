@@ -1,0 +1,9 @@
+/target
+.env
+.env.*
+*.local.*
+.claude/settings.local.json
+# エージェントの生成物
+/drafts
+/reports
+.DS_Store
