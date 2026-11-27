@@ -18,4 +18,4 @@ Rust製の業務向けAIエージェント集です。共通基盤（Tool trait�
 | 4 | SES 案件進捗・スキルシート要約 | [docs/requests/04-ses-dashboard.md](docs/requests/04-ses-dashboard.md) |
 
 ## 状態
-ステップ1 実装中（段階1: Tool trait・作業フォルダの制限・汎用ツール 完了）。
+ステップ1 実装中（段階2: Claude Code（サブスクリプション）との接続・MCPでのツール公開・マスク処理 完了）。
