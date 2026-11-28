@@ -47,6 +47,7 @@ fn real_name_never_reaches_claude_and_denied_write_is_not_executed() {
         mcp_config: host.claude_mcp_config(),
         allowed_tools: host.qualified_tool_names(),
         transcript: Some(transcript.clone()),
+        subscription_only: true,
     });
 
     let mut events = Vec::new();

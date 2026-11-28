@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use std::time::{Duration, Instant};
+
 use agent_core::{Backend, BackendError, BackendEvent};
 use backend_claude::{ClaudeCode, ClaudeCodeConfig, ParsedLine, StreamParser};
 use serde_json::json;
@@ -37,7 +39,7 @@ fn fake_claude(dir: &Path, output: &Path, exit_code: i32) -> PathBuf {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncat > '{d}/stdin.txt'\nprintf '%s\\n' \"$@\" > '{d}/args.txt'\ncat '{o}'\necho 'some warning' >&2\nexit {exit_code}\n",
+            "#!/bin/sh\ncat > '{d}/stdin.txt'\nprintf '%s\\n' \"$@\" > '{d}/args.txt'\necho \"${{ANTHROPIC_API_KEY-unset}}\" > '{d}/env.txt'\ncat '{o}'\necho 'some warning' >&2\nexit {exit_code}\n",
             d = dir.display(),
             o = output.display()
         ),
@@ -56,6 +58,7 @@ fn backend(binary: PathBuf, cwd: &Path) -> ClaudeCode {
         mcp_config: json!({"mcpServers": {}}),
         allowed_tools: allowed_tools(),
         transcript: None,
+        subscription_only: true,
     })
 }
 
@@ -314,4 +317,81 @@ fn missing_binary_is_spawn_error() {
         run(&mut claude, "x").0,
         Err(BackendError::Spawn(_))
     ));
+}
+
+#[test]
+fn api_key_is_not_passed_to_claude() {
+    // このテストだけが ANTHROPIC_API_KEY を読む（偽の claude が env.txt に書き出す）
+    // SAFETY: 他のテストはこの変数を読み書きしない
+    unsafe { std::env::set_var("ANTHROPIC_API_KEY", "sk-test-should-not-leak") };
+    let dir = tempfile::tempdir().unwrap();
+    let mut claude = backend(
+        fake_claude(dir.path(), &fixture("turn1_tools.jsonl"), 0),
+        dir.path(),
+    );
+    run(&mut claude, "x").0.unwrap();
+    let seen = fs::read_to_string(dir.path().join("env.txt")).unwrap();
+    unsafe { std::env::remove_var("ANTHROPIC_API_KEY") };
+    assert_eq!(
+        seen.trim(),
+        "unset",
+        "サブスクリプションだけで動かすため、APIキーは渡さない"
+    );
+}
+
+#[test]
+fn interrupt_stops_running_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = fs::read_to_string(fixture("turn1_tools.jsonl"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let script = dir.path().join("claude");
+    // init を出したあと、応答の途中で止まっている状態をまねる
+    let init_file = dir.path().join("init.jsonl");
+    fs::write(&init_file, format!("{init}\n")).unwrap();
+    // echo はバックスラッシュを解釈して JSON を壊すことがあるので、ファイルから cat する
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncat '{}'\nexec sleep 30\n",
+            init_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut claude = backend(script, dir.path());
+    let interrupter = claude.interrupter();
+    assert!(!interrupter.interrupt(), "実行前は何もしない");
+
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let r = claude.run_turn("x", &mut |e| {
+            let _ = tx.send(e);
+        });
+        (r, claude)
+    });
+    // 応答が始まった（init を受け取った）ことを確認してから止める
+    let first = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("init が届くはず");
+    assert!(
+        matches!(first, BackendEvent::SessionStarted { .. }),
+        "{first:?}"
+    );
+    assert!(interrupter.interrupt(), "実行中なので止める");
+    let (result, claude) = handle.join().unwrap();
+
+    assert!(
+        matches!(result, Err(BackendError::Interrupted)),
+        "{result:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // 中断してもセッションIDは残るので、次の入力はそれより前の会話の続きになる
+    assert_eq!(claude.session_id(), Some(SESSION));
+    assert!(!interrupter.interrupt(), "終わったあとは何もしない");
 }

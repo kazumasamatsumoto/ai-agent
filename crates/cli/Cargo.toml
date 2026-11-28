@@ -1,0 +1,21 @@
+[package]
+name = "agent-cli"
+description = "対話型CLIエージェント（Claude Code のサブスクリプションで動く）"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agent"
+path = "src/main.rs"
+
+[dependencies]
+agent-core.workspace = true
+privacy.workspace = true
+mcp-host.workspace = true
+tools-basic.workspace = true
+backend-claude = { path = "../backend-claude" }
+serde_json.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+rustyline = "19"
+ctrlc = "3.5"

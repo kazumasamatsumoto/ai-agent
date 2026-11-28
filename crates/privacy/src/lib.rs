@@ -121,6 +121,12 @@ impl Masker {
     }
 }
 
+impl AsRef<Masker> for Masker {
+    fn as_ref(&self) -> &Masker {
+        self
+    }
+}
+
 /// 0 → A, 25 → Z, 26 → AA, 27 → AB …
 fn alphabet_label(mut i: usize) -> String {
     let mut label = Vec::new();
@@ -179,13 +185,15 @@ fn map_json_strings(value: Value, f: &dyn Fn(&str) -> String) -> Value {
 /// ストリーミングで届く文字列を、仮名の途中で切らずに実名へ戻す。
 ///
 /// 「エンジ」「ニアAさん」のように仮名が2回に分かれて届いても、正しく「山田さん」に戻す。
-pub struct StreamUnmasker<'m> {
-    masker: &'m Masker,
+///
+/// `&Masker` でも `Arc<Masker>` でも受け取れる（`AsRef<Masker>` を実装していればよい）。
+pub struct StreamUnmasker<M: AsRef<Masker>> {
+    masker: M,
     pending: String,
 }
 
-impl<'m> StreamUnmasker<'m> {
-    pub fn new(masker: &'m Masker) -> Self {
+impl<M: AsRef<Masker>> StreamUnmasker<M> {
+    pub fn new(masker: M) -> Self {
         Self {
             masker,
             pending: String::new(),
@@ -197,14 +205,14 @@ impl<'m> StreamUnmasker<'m> {
         self.pending.push_str(chunk);
         let hold = self.held_suffix_len();
         let split = self.pending.len() - hold;
-        let ready = self.masker.unmask(&self.pending[..split]);
+        let ready = self.masker.as_ref().unmask(&self.pending[..split]);
         self.pending.drain(..split);
         ready
     }
 
     /// 最後に残っている部分を返す
     pub fn finish(&mut self) -> String {
-        let rest = self.masker.unmask(&self.pending);
+        let rest = self.masker.as_ref().unmask(&self.pending);
         self.pending.clear();
         rest
     }
@@ -212,7 +220,7 @@ impl<'m> StreamUnmasker<'m> {
     /// 末尾のうち、どれかの仮名の「途中まで」に一致している部分のバイト長
     fn held_suffix_len(&self) -> usize {
         let mut best = 0;
-        for alias in self.masker.aliases() {
+        for alias in self.masker.as_ref().aliases() {
             for (idx, _) in alias.char_indices().skip(1) {
                 let prefix = &alias[..idx];
                 if prefix.len() > best && self.pending.ends_with(prefix) {

@@ -9,17 +9,20 @@
 //! - ユーザー・プロジェクトの設定（フックやプラグイン）は読み込まない（`--setting-sources ""`）
 //! - 許可していないツールは確認なしで拒否する（`--permission-mode dontAsk`）
 //! - 起動時に報告されたツール一覧に、許可していないものが1つでもあれば中断する
+//! - 既定では `ANTHROPIC_API_KEY` などを子プロセスに渡さない（APIの従量課金ではなく、
+//!   必ずサブスクリプションで動かすため）
 
 mod parser;
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use agent_core::{Backend, BackendError, BackendEvent, TurnOutcome};
+use agent_core::{Backend, BackendError, BackendEvent, Interrupter, TurnOutcome};
 use serde_json::Value;
 
 pub use parser::{ParsedLine, StreamParser};
@@ -39,11 +42,17 @@ pub struct ClaudeCodeConfig {
     pub allowed_tools: Vec<String>,
     /// Claude Code の生の出力（JSONL）を保存する先。調査用
     pub transcript: Option<PathBuf>,
+    /// true なら、APIキーの環境変数を子プロセスから取り除き、サブスクリプションだけで動かす
+    pub subscription_only: bool,
 }
+
+/// サブスクリプションではなくAPIの従量課金に切り替わってしまう環境変数
+pub const API_CREDENTIAL_ENV_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
 pub struct ClaudeCode {
     config: ClaudeCodeConfig,
     session_id: Option<String>,
+    interrupter: Interrupter,
 }
 
 impl ClaudeCode {
@@ -51,6 +60,7 @@ impl ClaudeCode {
         Self {
             config,
             session_id: None,
+            interrupter: Interrupter::default(),
         }
     }
 
@@ -103,6 +113,10 @@ impl Backend for ClaudeCode {
         "claude-code"
     }
 
+    fn interrupter(&self) -> Interrupter {
+        self.interrupter.clone()
+    }
+
     fn reset(&mut self) {
         self.session_id = None;
     }
@@ -112,14 +126,23 @@ impl Backend for ClaudeCode {
         prompt: &str,
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<TurnOutcome, BackendError> {
-        let mut child = Command::new(&self.config.binary)
+        let mut command = Command::new(&self.config.binary);
+        command
             .args(self.build_args())
             .current_dir(&self.config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(BackendError::Spawn)?;
+            // 別のプロセスグループにする。ターミナルの Ctrl+C が直接届かないようにし、
+            // 止めるかどうかはこちらで決める
+            .process_group(0);
+        if self.config.subscription_only {
+            for var in API_CREDENTIAL_ENV_VARS {
+                command.env_remove(var);
+            }
+        }
+        let mut child = command.spawn().map_err(BackendError::Spawn)?;
+        self.interrupter.started(child.id());
 
         {
             let mut stdin = child.stdin.take().expect("stdin は piped");
@@ -191,10 +214,14 @@ impl Backend for ClaudeCode {
             let _ = child.kill();
         }
         let status = child.wait()?;
+        let interrupted = self.interrupter.finished();
         let stderr = stderr.join().unwrap_or_default();
 
         if let Some(f) = failure {
             return Err(f);
+        }
+        if interrupted {
+            return Err(BackendError::Interrupted);
         }
         outcome.ok_or(BackendError::NoResult {
             code: status.code(),
