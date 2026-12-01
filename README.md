@@ -32,6 +32,15 @@ agent
 | Ctrl+C | 応答の途中で止める（中断した回答はAIの記憶に残らない） |
 | `agent -p "質問"` | 1回だけ質問して終了（確認が必要なツールは実行しない） |
 
+### API版（学習用・開発中）
+エージェントループの仕組みを理解するため、Claude Code に頼らず Messages API を直接呼ぶバックエンドも作っています。**APIキーが必要で、従量課金です。**
+
+```sh
+export ANTHROPIC_API_KEY=...   # console.anthropic.com で発行（利用上限の設定を推奨）
+agent --backend api                  # 段階1: ツールなしの会話
+agent --backend api --show-thinking  # AIの思考の要約も薄い色で表示
+```
+
 ## 安全のための設計
 
 - **AIが使えるのは、このプログラムが公開したツールだけ**です。Claude Code の内蔵ツール（Read / Bash など）はすべて無効にし、ユーザーの設定・フック・プラグインも読み込みません。起動時に想定外のツールが1つでも有効になっていたら、その場で中断します。
@@ -59,6 +68,7 @@ Claude Code のログイン情報を取り出して API を直接呼ぶことは
 | `privacy` | 実名⇔仮名のマスク、ストリーミング中の復元、`Sensitive<T>` |
 | `mcp-host` | ツールを MCP サーバーとして公開。入力の仮名を戻す→確認→実行→結果をマスク |
 | `backend-claude` | `claude -p` を安全な引数で起動し、出力（stream-json）を読む |
+| `backend-api` | Messages API を直接呼ぶ。SSE のパース、ストリームからのメッセージ組み立て、会話履歴の管理を自前で行う |
 | `cli` | `agent` コマンド本体（REPL、確認プロンプト、表示） |
 
 ## 開発
@@ -66,6 +76,7 @@ Claude Code のログイン情報を取り出して API を直接呼ぶことは
 ```sh
 cargo test                                                   # APIもサブスクリプションも使わない
 cargo test -p backend-claude --test live -- --ignored        # 本物の Claude Code で確認（使用量を消費する）
+cargo test -p backend-api --test live -- --ignored --nocapture  # 本物の API で確認（従量課金）
 ```
 
 テスト用の Claude Code の出力（`crates/backend-claude/tests/fixtures/`）は、実際の出力から環境情報を取り除いたものです。取り直すときは `scripts/sanitize-fixture.sh` を通してください。

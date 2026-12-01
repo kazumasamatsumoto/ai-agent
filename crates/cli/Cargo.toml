@@ -15,6 +15,7 @@ privacy.workspace = true
 mcp-host.workspace = true
 tools-basic.workspace = true
 backend-claude = { path = "../backend-claude" }
+backend-api = { path = "../backend-api" }
 serde_json.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 rustyline = "19"

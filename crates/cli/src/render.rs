@@ -5,7 +5,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use agent_core::BackendEvent;
+use agent_core::{BackendEvent, TokenUsage};
 use privacy::{Masker, StreamUnmasker};
 use serde_json::Value;
 
@@ -20,6 +20,10 @@ pub struct Renderer<W: Write> {
     stream: StreamUnmasker<Arc<Masker>>,
     color: bool,
     at_line_start: bool,
+    /// 思考を表示している途中か（薄い色で書く）
+    in_thinking: bool,
+    /// このセッションで使ったトークン数の合計（API版）
+    pub tokens: TokenUsage,
     /// 直近のサブスクリプション使用率（5時間枠, 7日枠）
     pub usage: (Option<f64>, Option<f64>),
     pub model: Option<String>,
@@ -33,6 +37,8 @@ impl<W: Write> Renderer<W> {
             masker,
             color,
             at_line_start: true,
+            in_thinking: false,
+            tokens: TokenUsage::default(),
             usage: (None, None),
             model: None,
         }
@@ -42,14 +48,22 @@ impl<W: Write> Renderer<W> {
         match event {
             BackendEvent::SessionStarted { model, .. } => self.model = Some(model.clone()),
             BackendEvent::TextDelta(text) => {
+                if self.in_thinking {
+                    self.end_block()?;
+                }
                 let ready = self.stream.push(text);
                 self.write_text(&ready)?;
             }
-            BackendEvent::TextBlockEnd => {
-                let rest = self.stream.finish();
-                self.write_text(&rest)?;
-                self.newline()?;
+            BackendEvent::ThinkingDelta(text) => {
+                if !self.in_thinking {
+                    self.end_block()?;
+                    self.in_thinking = true;
+                }
+                let ready = self.stream.push(text);
+                self.write_text(&ready)?;
             }
+            BackendEvent::TextBlockEnd => self.end_block()?,
+            BackendEvent::TokenUsage(u) => self.tokens += *u,
             BackendEvent::ToolUse { name, input } => {
                 self.flush_stream()?;
                 self.newline()?;
@@ -97,6 +111,14 @@ impl<W: Write> Renderer<W> {
         self.out.flush()
     }
 
+    /// 回答（または思考）の1ブロックを終える
+    fn end_block(&mut self) -> io::Result<()> {
+        self.flush_stream()?;
+        self.newline()?;
+        self.in_thinking = false;
+        Ok(())
+    }
+
     fn flush_stream(&mut self) -> io::Result<()> {
         let rest = self.stream.finish();
         self.write_text(&rest)
@@ -104,7 +126,11 @@ impl<W: Write> Renderer<W> {
 
     fn write_text(&mut self, text: &str) -> io::Result<()> {
         if !text.is_empty() {
-            self.out.write_all(text.as_bytes())?;
+            if self.in_thinking {
+                self.styled(DIM, text)?;
+            } else {
+                self.out.write_all(text.as_bytes())?;
+            }
             self.at_line_start = text.ends_with('\n');
         }
         Ok(())
@@ -256,6 +282,38 @@ mod tests {
         let mut colored = Renderer::new(Vec::new(), Arc::new(Masker::new()), true);
         colored.note("メモ").unwrap();
         assert_eq!(output(&colored), "\x1b[2mメモ\x1b[0m\n");
+    }
+
+    #[test]
+    fn thinking_is_dim_and_separated_from_answer() {
+        let mut r = Renderer::new(Vec::new(), Arc::new(Masker::new()), true);
+        r.event(&BackendEvent::ThinkingDelta("考え".into()))
+            .unwrap();
+        r.event(&BackendEvent::TextDelta("答え".into())).unwrap();
+        r.end_turn().unwrap();
+        assert_eq!(output(&r), "\x1b[2m考え\x1b[0m\n答え\n");
+    }
+
+    #[test]
+    fn sums_token_usage() {
+        let mut r = renderer();
+        let u = TokenUsage {
+            input: 10,
+            output: 5,
+            cache_read: 2,
+            cache_write: 1,
+        };
+        r.event(&BackendEvent::TokenUsage(u)).unwrap();
+        r.event(&BackendEvent::TokenUsage(u)).unwrap();
+        assert_eq!(
+            r.tokens,
+            TokenUsage {
+                input: 20,
+                output: 10,
+                cache_read: 4,
+                cache_write: 2
+            }
+        );
     }
 
     #[test]

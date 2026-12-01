@@ -13,17 +13,41 @@ pub enum BackendEvent {
     SessionStarted { session_id: String, model: String },
     /// 回答の文字列の断片（ストリーミング）
     TextDelta(String),
-    /// 回答の1ブロックが終わった（改行を入れる目安）
+    /// 思考の文字列の断片（表示する設定のときだけ届く）
+    ThinkingDelta(String),
+    /// 回答（または思考）の1ブロックが終わった（改行を入れる目安）
     TextBlockEnd,
     /// AIがツールを呼んだ（入力はAIが書いたまま。仮名を含みうる）
     ToolUse { name: String, input: Value },
     /// ツールの結果がAIに返された
     ToolResult { is_error: bool, text: String },
+    /// 1回のAPI呼び出しで使ったトークン数
+    TokenUsage(TokenUsage),
     /// サブスクリプションの使用率（0.0〜1.0）
     Usage {
         five_hour: Option<f64>,
         seven_day: Option<f64>,
     },
+}
+
+/// トークン数。`+=` で合計できる
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    /// キャッシュから読んだ入力（通常の入力より安い）
+    pub cache_read: u64,
+    /// キャッシュに書き込んだ入力（通常の入力より少し高い）
+    pub cache_write: u64,
+}
+
+impl std::ops::AddAssign for TokenUsage {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
 }
 
 /// 1回の入力の最終結果
@@ -52,6 +76,8 @@ pub enum BackendError {
     NoResult { code: Option<i32>, stderr: String },
     #[error("中断しました")]
     Interrupted,
+    #[error("{0}")]
+    Api(String),
 }
 
 /// 実行中の応答を外から止めるためのハンドル（Ctrl+C のハンドラから呼ぶ）。

@@ -14,8 +14,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use agent_core::{Backend, BackendError, Permission, ToolRegistry, Workspace};
+use backend_api::client::{API_KEY_ENV, ApiKey, HttpTransport};
+use backend_api::{ApiBackend, ApiConfig};
 use backend_claude::{ClaudeCode, ClaudeCodeConfig};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use mcp_host::McpHost;
 use privacy::Masker;
 use rustyline::error::ReadlineError;
@@ -37,9 +39,15 @@ struct Args {
     /// 作業フォルダ（省略時はカレントディレクトリ）
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
-    /// 使うモデル（省略時はサブスクリプションの既定）
+    /// AIの呼び出し方
+    #[arg(long, value_enum, default_value_t = BackendKind::ClaudeCode)]
+    backend: BackendKind,
+    /// 使うモデル（省略時: claude-code はサブスクリプションの既定、api は claude-opus-5-5）
     #[arg(long)]
     model: Option<String>,
+    /// AIの思考（要約）を薄い色で表示する（api のみ）
+    #[arg(long)]
+    show_thinking: bool,
     /// `claude` コマンドの場所
     #[arg(long, default_value = "claude", value_name = "PATH")]
     claude_bin: PathBuf,
@@ -47,6 +55,20 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     transcript: Option<PathBuf>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendKind {
+    /// Claude Code（`claude -p`）をサブスクリプションで使う
+    ClaudeCode,
+    /// Messages API を直接呼ぶ（ANTHROPIC_API_KEY が必要・従量課金）。エージェントループは自前
+    Api,
+}
+
+/// API版（段階1）用。まだツールはない
+const API_SYSTEM_PROMPT: &str = "\
+あなたは、ユーザーのPCのターミナルで動くアシスタントです。日本語で簡潔に答えてください。
+- いまはファイルを読んだりコマンドを実行したりする手段がありません。必要ならユーザーに内容を貼ってもらってください。
+- 推測で事実を補わないでください。分からないことは分からないと答えてください。";
 
 const SYSTEM_PROMPT: &str = "\
 あなたは、ユーザーのPC上の作業フォルダで動くCLIエージェントです。日本語で簡潔に答えてください。
@@ -66,45 +88,69 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<ExitCode, String> {
-    if let Some(warning) = preflight::check(&args.claude_bin)? {
-        eprintln!("{warning}");
-    }
-
     let root = match &args.cwd {
         Some(dir) => dir.clone(),
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
     let ws = Workspace::new(&root).map_err(|e| e.to_string())?;
 
-    let mut registry = ToolRegistry::new();
-    tools_basic::register_all(&mut registry, &ws);
-    let tool_list: Vec<(String, String, Permission)> = registry
-        .iter()
-        .map(|t| {
-            (
-                t.name().to_string(),
-                t.description().to_string(),
-                t.permission(),
-            )
-        })
-        .collect();
-
     // 通常モードではマスクしない（業務モードで名簿などを登録する）
     let masker = Arc::new(Masker::new());
     let approver = Arc::new(TerminalApprover::default());
-    let host =
-        McpHost::start(registry, approver.clone(), masker.clone()).map_err(|e| e.to_string())?;
 
-    let mut backend = ClaudeCode::new(ClaudeCodeConfig {
-        binary: args.claude_bin.clone(),
-        cwd: ws.root().to_path_buf(),
-        model: args.model.clone(),
-        system_prompt: format!("{SYSTEM_PROMPT}\n作業フォルダ: {}", ws.root().display()),
-        mcp_config: host.claude_mcp_config(),
-        allowed_tools: host.qualified_tool_names(),
-        transcript: args.transcript.clone(),
-        subscription_only: true,
-    });
+    let mut tool_list: Vec<(String, String, Permission)> = Vec::new();
+    // MCP サーバーは backend が使い終わるまで生かしておく
+    let mut _host: Option<McpHost> = None;
+    let (mut backend, label): (Box<dyn Backend>, &str) = match args.backend {
+        BackendKind::ClaudeCode => {
+            if let Some(warning) = preflight::check(&args.claude_bin)? {
+                eprintln!("{warning}");
+            }
+            let mut registry = ToolRegistry::new();
+            tools_basic::register_all(&mut registry, &ws);
+            tool_list = registry
+                .iter()
+                .map(|t| {
+                    (
+                        t.name().to_string(),
+                        t.description().to_string(),
+                        t.permission(),
+                    )
+                })
+                .collect();
+            let host = McpHost::start(registry, approver.clone(), masker.clone())
+                .map_err(|e| e.to_string())?;
+            let backend = ClaudeCode::new(ClaudeCodeConfig {
+                binary: args.claude_bin.clone(),
+                cwd: ws.root().to_path_buf(),
+                model: args.model.clone(),
+                system_prompt: format!("{SYSTEM_PROMPT}\n作業フォルダ: {}", ws.root().display()),
+                mcp_config: host.claude_mcp_config(),
+                allowed_tools: host.qualified_tool_names(),
+                transcript: args.transcript.clone(),
+                subscription_only: true,
+            });
+            _host = Some(host);
+            (Box::new(backend), "Claude Code（サブスクリプション）")
+        }
+        BackendKind::Api => {
+            let key = ApiKey::from_env().ok_or_else(|| {
+                format!(
+                    "--backend api には環境変数 {API_KEY_ENV} が必要です（console.anthropic.com で発行。従量課金です）"
+                )
+            })?;
+            let mut config = ApiConfig {
+                system_prompt: API_SYSTEM_PROMPT.into(),
+                show_thinking: args.show_thinking,
+                ..ApiConfig::default()
+            };
+            if let Some(model) = &args.model {
+                config.model = model.clone();
+            }
+            let backend = ApiBackend::new(Box::new(HttpTransport::new(key)), config);
+            (Box::new(backend), "Messages API（従量課金・ツールなし）")
+        }
+    };
 
     // Ctrl+C: 応答の途中なら止める。確認の入力待ちなら、その確認は拒否扱いにする
     {
@@ -123,7 +169,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
 
     if let Some(prompt) = &args.print {
         let ok = run_turn(
-            &mut backend,
+            backend.as_mut(),
             &mut renderer,
             &mut session,
             prompt,
@@ -138,7 +184,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
     }
 
     println!(
-        "agent {} ─ AI: Claude Code（サブスクリプション） ─ 作業フォルダ: {}",
+        "agent {} ─ AI: {label} ─ 作業フォルダ: {}",
         env!("CARGO_PKG_VERSION"),
         ws.root().display()
     );
@@ -167,6 +213,9 @@ fn run(args: Args) -> Result<ExitCode, String> {
             Some(Command::Exit) => break,
             Some(Command::Help) => println!("{}", commands::HELP),
             Some(Command::Tools) => {
+                if tool_list.is_empty() {
+                    println!("  （このバックエンドではまだツールを使えません）");
+                }
                 for (name, description, permission) in &tool_list {
                     let mark = match permission {
                         Permission::ReadOnly => "確認なし",
@@ -185,13 +234,13 @@ fn run(args: Args) -> Result<ExitCode, String> {
                 session = Session::default();
                 let _ = renderer.note("会話をリセットしました");
             }
-            Some(Command::Cost) => println!("{}", session.report(&renderer)),
+            Some(Command::Cost) => println!("{}", session.report(backend.name(), &renderer)),
             Some(Command::Unknown(name)) => {
                 let _ = renderer.error(&format!("不明なコマンドです: /{name}（/help で一覧）"));
             }
             None => {
                 run_turn(
-                    &mut backend,
+                    backend.as_mut(),
                     &mut renderer,
                     &mut session,
                     input,
@@ -213,7 +262,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
 
 /// 1回の入力を処理する。成功したら true
 fn run_turn(
-    backend: &mut ClaudeCode,
+    backend: &mut dyn Backend,
     renderer: &mut Renderer<io::Stdout>,
     session: &mut Session,
     input: &str,
@@ -239,7 +288,12 @@ fn run_turn(
         Ok(outcome) => {
             session.record(&outcome);
             if outcome.is_error {
-                let _ = renderer.error("AIの処理がエラーで終了しました");
+                let detail = if outcome.text.is_empty() {
+                    "AIの処理がエラーで終了しました"
+                } else {
+                    &outcome.text
+                };
+                let _ = renderer.error(detail);
             }
             !outcome.is_error
         }
@@ -270,14 +324,24 @@ impl Session {
         self.duration_ms += outcome.duration_ms;
     }
 
-    fn report<W: io::Write>(&self, renderer: &Renderer<W>) -> String {
-        let pct = |v: Option<f64>| v.map_or("不明".to_string(), |v| format!("{:.0}%", v * 100.0));
-        format!(
-            "モデル: {}\n入力: {}回（AIの内部ステップ {}回）、合計 {:.1}秒\nサブスクリプション使用率: 5時間枠 {} ／ 7日枠 {}\n参考: API料金に換算すると ${:.3}（サブスクリプションでは請求されません）",
+    fn report<W: io::Write>(&self, backend: &str, renderer: &Renderer<W>) -> String {
+        let head = format!(
+            "モデル: {}\n入力: {}回（AIの内部ステップ {}回）、合計 {:.1}秒",
             renderer.model.as_deref().unwrap_or("（まだ未使用）"),
             self.turns,
             self.tool_rounds,
             self.duration_ms as f64 / 1000.0,
+        );
+        if backend == "api" {
+            let t = renderer.tokens;
+            return format!(
+                "{head}\nトークン: 入力 {} ／ 出力 {} ／ キャッシュ読み込み {} ／ キャッシュ書き込み {}\n（従量課金です。料金はコンソールで確認してください）",
+                t.input, t.output, t.cache_read, t.cache_write
+            );
+        }
+        let pct = |v: Option<f64>| v.map_or("不明".to_string(), |v| format!("{:.0}%", v * 100.0));
+        format!(
+            "{head}\nサブスクリプション使用率: 5時間枠 {} ／ 7日枠 {}\n参考: API料金に換算すると ${:.3}（サブスクリプションでは請求されません）",
             pct(renderer.usage.0),
             pct(renderer.usage.1),
             self.cost_usd,

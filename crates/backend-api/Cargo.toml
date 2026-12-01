@@ -1,0 +1,13 @@
+[package]
+name = "backend-api"
+description = "Anthropic Messages API を直接呼び、エージェントループを自前で回すバックエンド"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq = "3.5"
