@@ -153,6 +153,17 @@ impl Assembler {
         }
     }
 
+    /// ここまでに届いた回答のテキスト（中断したときに履歴へ残す）
+    pub fn partial_text(&self) -> String {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Partial::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `message_stop` まで届いたか
     pub fn is_finished(&self) -> bool {
         self.finished

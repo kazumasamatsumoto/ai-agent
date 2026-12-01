@@ -37,9 +37,11 @@ agent
 
 ```sh
 export ANTHROPIC_API_KEY=...   # console.anthropic.com で発行（利用上限の設定を推奨）
-agent --backend api                  # 段階1: ツールなしの会話
+agent --backend api                  # ツールも確認も Claude Code 版と同じように使える
 agent --backend api --show-thinking  # AIの思考の要約も薄い色で表示
 ```
+
+`claude -p` 版との違いは、ツールを MCP サーバー経由ではなく同じプロセスの中で直接呼ぶことと、Ctrl+C で中断した回答も「中断した」という注記つきで履歴に残ることです。`ANTHROPIC_BASE_URL` で送り先を変えられます（テスト用）。
 
 ## 安全のための設計
 
@@ -63,12 +65,12 @@ Claude Code のログイン情報を取り出して API を直接呼ぶことは
 
 | クレート | 役割 |
 |---|---|
-| `agent-core` | `Tool` trait、ツール一覧、作業フォルダの制限、AIの部分を差し替えるための `Backend` trait |
+| `agent-core` | `Tool` trait、ツール一覧、作業フォルダの制限、AIの部分を差し替えるための `Backend` trait、ツール実行の安全策（`ToolExecutor`: 仮名の復元→確認→実行→マスク） |
 | `tools-basic` | 汎用ツール: `read_file` / `list_dir` / `grep`（確認なし）、`write_file` / `edit_file` / `bash`（要確認） |
 | `privacy` | 実名⇔仮名のマスク、ストリーミング中の復元、`Sensitive<T>` |
-| `mcp-host` | ツールを MCP サーバーとして公開。入力の仮名を戻す→確認→実行→結果をマスク |
+| `mcp-host` | ツールを MCP サーバーとして公開（実行は `ToolExecutor` を通す） |
 | `backend-claude` | `claude -p` を安全な引数で起動し、出力（stream-json）を読む |
-| `backend-api` | Messages API を直接呼ぶ。SSE のパース、ストリームからのメッセージ組み立て、会話履歴の管理を自前で行う |
+| `backend-api` | Messages API を直接呼ぶ。SSE のパース、ストリームからのメッセージ組み立て、会話履歴の管理、エージェントループ（ツール実行の繰り返し）を自前で行う |
 | `cli` | `agent` コマンド本体（REPL、確認プロンプト、表示） |
 
 ## 開発

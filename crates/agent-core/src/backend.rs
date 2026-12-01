@@ -90,7 +90,9 @@ pub struct Interrupter {
 
 #[derive(Debug, Default)]
 struct InterruptState {
-    /// 実行中の子プロセスの ID
+    /// 応答の処理中か
+    active: bool,
+    /// 実行中の子プロセスの ID（子プロセスを使うバックエンドのみ）
     running: Option<u32>,
     requested: bool,
 }
@@ -99,31 +101,46 @@ impl Interrupter {
     /// 中断を要求する。実行中の応答があれば `true`
     pub fn interrupt(&self) -> bool {
         let mut s = self.lock();
-        match s.running {
-            Some(pid) => {
-                s.requested = true;
-                // libc に依存しないため外部コマンドを使う
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                true
-            }
-            None => false,
+        if !s.active {
+            return false;
         }
+        s.requested = true;
+        if let Some(pid) = s.running {
+            // libc に依存しないため外部コマンドを使う
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        true
     }
 
-    /// バックエンドが子プロセスを起動したときに呼ぶ
+    /// 応答の処理を始めるときに呼ぶ（同じプロセスの中で処理するバックエンド用）。
+    /// 処理の途中で [`is_requested`](Self::is_requested) を見て、自分で止まる
+    pub fn begin(&self) {
+        let mut s = self.lock();
+        s.active = true;
+        s.requested = false;
+    }
+
+    /// 中断が要求されているか
+    pub fn is_requested(&self) -> bool {
+        self.lock().requested
+    }
+
+    /// バックエンドが子プロセスを起動したときに呼ぶ。中断すると、このプロセスに TERM を送る
     pub fn started(&self, pid: u32) {
         let mut s = self.lock();
+        s.active = true;
         s.running = Some(pid);
         s.requested = false;
     }
 
-    /// バックエンドが子プロセスの終了を確認したときに呼ぶ。中断が要求されていたら `true`
+    /// 応答の処理が終わったときに呼ぶ。中断が要求されていたら `true`
     pub fn finished(&self) -> bool {
         let mut s = self.lock();
+        s.active = false;
         s.running = None;
         std::mem::take(&mut s.requested)
     }
@@ -149,4 +166,25 @@ pub trait Backend {
 
     /// 会話をリセットする（`/clear`）
     fn reset(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_only_while_active() {
+        let i = Interrupter::default();
+        assert!(!i.interrupt(), "処理中でなければ何もしない");
+        assert!(!i.is_requested());
+
+        i.begin();
+        assert!(i.clone().interrupt(), "clone からでも同じ状態を操作できる");
+        assert!(i.is_requested());
+        assert!(i.finished());
+        assert!(!i.is_requested());
+
+        i.begin();
+        assert!(!i.finished(), "要求がなければ false");
+    }
 }

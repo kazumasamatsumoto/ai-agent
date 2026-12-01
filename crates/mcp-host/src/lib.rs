@@ -13,7 +13,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::thread;
 
-use agent_core::{Permission, ToolRegistry};
+pub use agent_core::{ApprovalRequest, Approver};
+use agent_core::{ToolExecutor, ToolRegistry};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -32,19 +33,6 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-/// 書き込みなど、確認が必要なツールを実行してよいかを決める
-pub trait Approver: Send + Sync {
-    /// `true` なら実行する。ユーザーに聞く場合はここでブロックしてよい
-    fn approve(&self, request: &ApprovalRequest) -> bool;
-}
-
-#[derive(Debug, Clone)]
-pub struct ApprovalRequest {
-    pub tool: String,
-    /// 例: `edit_file README.md（3行 → 5行）`。実名のまま（ローカルでの表示用）
-    pub summary: String,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     #[error("MCPサーバーを起動できません: {0}")]
@@ -54,47 +42,27 @@ pub enum HostError {
 /// MCP サーバーの名前。Claude Code からはツールが `mcp__agent__read_file` のように見える
 pub const SERVER_NAME: &str = "agent";
 
+/// 安全策（仮名の復元・確認・マスク）は [`ToolExecutor`] が行う。ここは MCP の形に変換するだけ
 struct Core {
-    registry: ToolRegistry,
-    approver: Arc<dyn Approver>,
-    masker: Arc<Masker>,
+    executor: ToolExecutor,
 }
 
 impl Core {
     /// 1回のツール呼び出し。同期処理（ファイル操作・コマンド実行・ユーザーへの確認）なので
     /// tokio の spawn_blocking の中で呼ぶ
     fn call(&self, name: &str, arguments: Value) -> CallToolResult {
-        let Some(tool) = self.registry.get(name) else {
-            return self.error(format!("不明なツールです: {name}"));
-        };
-        let arguments = self.masker.unmask_json(arguments);
-        let prepared = match tool.prepare(arguments) {
-            Ok(p) => p,
-            Err(e) => return self.error(e.to_string()),
-        };
-        if prepared.permission == Permission::RequiresApproval {
-            let request = ApprovalRequest {
-                tool: name.to_string(),
-                summary: prepared.summary.clone(),
-            };
-            if !self.approver.approve(&request) {
-                return self.error(
-                    "ユーザーが実行を許可しませんでした。別の方法を提案するか、ユーザーに確認してください".to_string(),
-                );
-            }
+        let out = self.executor.call(name, arguments);
+        let content = vec![ContentBlock::text(out.text)];
+        if out.is_error {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
         }
-        match prepared.run() {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(self.masker.mask(&text))]),
-            Err(e) => self.error(e.to_string()),
-        }
-    }
-
-    fn error(&self, message: String) -> CallToolResult {
-        CallToolResult::error(vec![ContentBlock::text(self.masker.mask(&message))])
     }
 
     fn tool_list(&self) -> Vec<Tool> {
-        self.registry
+        self.executor
+            .registry()
             .iter()
             .map(|t| {
                 let schema = match t.input_schema() {
@@ -160,9 +128,7 @@ impl McpHost {
     ) -> Result<Self, HostError> {
         let tool_names = registry.iter().map(|t| t.name().to_string()).collect();
         let core = Arc::new(Core {
-            registry,
-            approver,
-            masker,
+            executor: ToolExecutor::new(registry, approver, masker),
         });
         let token = uuid::Uuid::new_v4().simple().to_string();
         let cancel = CancellationToken::new();

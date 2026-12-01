@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use agent_core::{Backend, BackendError, Permission, ToolRegistry, Workspace};
-use backend_api::client::{API_KEY_ENV, ApiKey, HttpTransport};
+use agent_core::{Backend, BackendError, Permission, ToolExecutor, ToolRegistry, Workspace};
+use backend_api::client::{API_KEY_ENV, ApiKey, HttpTransport, url_from_env};
 use backend_api::{ApiBackend, ApiConfig};
 use backend_claude::{ClaudeCode, ClaudeCodeConfig};
 use clap::{Parser, ValueEnum};
@@ -64,12 +64,6 @@ enum BackendKind {
     Api,
 }
 
-/// API版（段階1）用。まだツールはない
-const API_SYSTEM_PROMPT: &str = "\
-あなたは、ユーザーのPCのターミナルで動くアシスタントです。日本語で簡潔に答えてください。
-- いまはファイルを読んだりコマンドを実行したりする手段がありません。必要ならユーザーに内容を貼ってもらってください。
-- 推測で事実を補わないでください。分からないことは分からないと答えてください。";
-
 const SYSTEM_PROMPT: &str = "\
 あなたは、ユーザーのPC上の作業フォルダで動くCLIエージェントです。日本語で簡潔に答えてください。
 - 使えるのは、与えられたツール（read_file / list_dir / grep / write_file / edit_file / bash）だけです。作業フォルダの外のファイルは扱えません。
@@ -98,7 +92,20 @@ fn run(args: Args) -> Result<ExitCode, String> {
     let masker = Arc::new(Masker::new());
     let approver = Arc::new(TerminalApprover::default());
 
-    let mut tool_list: Vec<(String, String, Permission)> = Vec::new();
+    let mut registry = ToolRegistry::new();
+    tools_basic::register_all(&mut registry, &ws);
+    let tool_list: Vec<(String, String, Permission)> = registry
+        .iter()
+        .map(|t| {
+            (
+                t.name().to_string(),
+                t.description().to_string(),
+                t.permission(),
+            )
+        })
+        .collect();
+    let system_prompt = format!("{SYSTEM_PROMPT}\n作業フォルダ: {}", ws.root().display());
+
     // MCP サーバーは backend が使い終わるまで生かしておく
     let mut _host: Option<McpHost> = None;
     let (mut backend, label): (Box<dyn Backend>, &str) = match args.backend {
@@ -106,25 +113,13 @@ fn run(args: Args) -> Result<ExitCode, String> {
             if let Some(warning) = preflight::check(&args.claude_bin)? {
                 eprintln!("{warning}");
             }
-            let mut registry = ToolRegistry::new();
-            tools_basic::register_all(&mut registry, &ws);
-            tool_list = registry
-                .iter()
-                .map(|t| {
-                    (
-                        t.name().to_string(),
-                        t.description().to_string(),
-                        t.permission(),
-                    )
-                })
-                .collect();
             let host = McpHost::start(registry, approver.clone(), masker.clone())
                 .map_err(|e| e.to_string())?;
             let backend = ClaudeCode::new(ClaudeCodeConfig {
                 binary: args.claude_bin.clone(),
                 cwd: ws.root().to_path_buf(),
                 model: args.model.clone(),
-                system_prompt: format!("{SYSTEM_PROMPT}\n作業フォルダ: {}", ws.root().display()),
+                system_prompt,
                 mcp_config: host.claude_mcp_config(),
                 allowed_tools: host.qualified_tool_names(),
                 transcript: args.transcript.clone(),
@@ -140,15 +135,26 @@ fn run(args: Args) -> Result<ExitCode, String> {
                 )
             })?;
             let mut config = ApiConfig {
-                system_prompt: API_SYSTEM_PROMPT.into(),
+                system_prompt,
                 show_thinking: args.show_thinking,
                 ..ApiConfig::default()
             };
             if let Some(model) = &args.model {
                 config.model = model.clone();
             }
-            let backend = ApiBackend::new(Box::new(HttpTransport::new(key)), config);
-            (Box::new(backend), "Messages API（従量課金・ツールなし）")
+            // ツールは MCP を通さず、同じプロセスの中で直接呼ぶ
+            let executor = ToolExecutor::new(registry, approver.clone(), masker.clone());
+            let mut transport = HttpTransport::new(key);
+            if let Some(url) = url_from_env() {
+                eprintln!("注意: API の送り先を {url} に変更しています（ANTHROPIC_BASE_URL）");
+                transport = transport.with_url(url);
+            }
+            let backend = ApiBackend::new(Box::new(transport), config)
+                .with_tools(Arc::new(executor));
+            (
+                Box::new(backend),
+                "Messages API（従量課金・自前のエージェントループ）",
+            )
         }
     };
 
@@ -213,9 +219,6 @@ fn run(args: Args) -> Result<ExitCode, String> {
             Some(Command::Exit) => break,
             Some(Command::Help) => println!("{}", commands::HELP),
             Some(Command::Tools) => {
-                if tool_list.is_empty() {
-                    println!("  （このバックエンドではまだツールを使えません）");
-                }
                 for (name, description, permission) in &tool_list {
                     let mark = match permission {
                         Permission::ReadOnly => "確認なし",
@@ -298,7 +301,12 @@ fn run_turn(
             !outcome.is_error
         }
         Err(BackendError::Interrupted) => {
-            let _ = renderer.note("（中断しました。中断した回答はAIの記憶に残りませんが、それより前の会話は続いています）");
+            let note = if backend.name() == "api" {
+                "（中断しました。途中までの回答と「中断した」ことはAIの記憶に残ります）"
+            } else {
+                "（中断しました。中断した回答はAIの記憶に残りませんが、それより前の会話は続いています）"
+            };
+            let _ = renderer.note(note);
             false
         }
         Err(e) => {

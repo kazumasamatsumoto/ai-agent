@@ -28,6 +28,7 @@ dependencies = [
 name = "agent-core"
 version = "0.1.0"
 dependencies = [
+ "privacy",
  "schemars",
  "serde",
  "serde_json",
@@ -162,6 +163,8 @@ name = "backend-api"
 version = "0.1.0"
 dependencies = [
  "agent-core",
+ "privacy",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",

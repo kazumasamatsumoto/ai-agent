@@ -10,6 +10,15 @@ use crate::assemble::ErrorBody;
 pub const API_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const API_VERSION: &str = "2023-06-01";
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+/// 送り先を変える環境変数（公式SDKと同じ名前）。例: `http://127.0.0.1:8080`
+pub const BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+
+/// `ANTHROPIC_BASE_URL` があれば、そこの `/v1/messages` を返す
+pub fn url_from_env() -> Option<String> {
+    let base = std::env::var(BASE_URL_ENV).ok()?;
+    let base = base.trim().trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}/v1/messages"))
+}
 
 /// APIキー。`Debug` で表示しても中身は出ない
 #[derive(Clone)]
@@ -65,7 +74,7 @@ fn http_message(status: u16, kind: &str, message: &str) -> String {
 }
 
 /// リクエストを送り、ストリーミングの応答（SSE のバイト列）を返すもの
-pub trait Transport: Send {
+pub trait Transport: Send + Sync {
     fn send(&self, body: &Value) -> Result<Box<dyn Read + Send>, TransportError>;
 }
 

@@ -11,3 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq = "3.5"
+
+[dev-dependencies]
+privacy.workspace = true
+schemars.workspace = true
